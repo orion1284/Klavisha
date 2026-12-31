@@ -1,7 +1,6 @@
-// Klavisha — нативное Windows-приложение на C# (.NET 8 + WinForms)
+// Klavisha — быстрое нативное Windows-приложение на C# (.NET 8 + WinForms)
 // Ноль внешних пакетов, ноль сетевых обращений, ноль телеметрии.
-// Сборка в один автономный .exe:
-//   dotnet publish -c Release -r win-x64 --self-contained true
+// Использует SendInput со scan-кодами, KEYEVENTF_EXTENDEDKEY и прямой Win32 Clipboard API.
 
 using System.Diagnostics;
 using System.Drawing;
@@ -36,7 +35,8 @@ internal sealed class SwitcherContext : ApplicationContext
     private const bool RestoreClipboard   = false;
     private const bool PlaySound          = true;
     private const bool DoubleTapFullLine  = true;
-    private const string ScopeMode        = "selection-or-line";
+
+    private string _scopeMode = "selection-or-line";
 
     private static readonly HashSet<string> ExcludedProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -53,8 +53,32 @@ internal sealed class SwitcherContext : ApplicationContext
 
     private readonly NotifyIcon _trayIcon;
     private readonly HotkeyWindow _window;
+    private readonly ToolStripMenuItem _modeWordItem;
+    private readonly ToolStripMenuItem _modeLineItem;
+    private readonly ToolStripMenuItem _modeAllItem;
     private bool _paused;
+    private bool _busy;
     private long _lastPressTicks;
+    private int _restoreGen;
+
+    private const uint INPUT_KEYBOARD        = 1;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint KEYEVENTF_KEYUP       = 0x0002;
+    private const uint CF_UNICODETEXT        = 13;
+    private const uint GMEM_MOVEABLE         = 0x0002;
+
+    private const ushort VK_LSHIFT   = 0xA0;
+    private const ushort VK_RSHIFT   = 0xA1;
+    private const ushort VK_LCONTROL = 0xA2;
+    private const ushort VK_RCONTROL = 0xA3;
+    private const ushort VK_LMENU    = 0xA4;
+    private const ushort VK_RMENU    = 0xA5;
+    private const ushort VK_HOME     = 0x24;
+    private const ushort VK_LEFT     = 0x25;
+    private const ushort VK_RIGHT    = 0x27;
+    private const ushort VK_A        = 0x41;
+    private const ushort VK_C        = 0x43;
+    private const ushort VK_V        = 0x56;
 
     static SwitcherContext()
     {
@@ -74,6 +98,15 @@ internal sealed class SwitcherContext : ApplicationContext
         menu.Items.Add("Инверсия регистра (Shift + Pause)", null, (_, _) => RunConversion(true));
         menu.Items.Add(new ToolStripSeparator());
 
+        var modeMenu = new ToolStripMenuItem("Без выделения брать");
+        _modeWordItem = new ToolStripMenuItem("Последнее слово (Ctrl+Shift+Left)", null, (_, _) => SetScope("selection-or-word"));
+        _modeLineItem = new ToolStripMenuItem("Всю строку до курсора (Shift+Home)", null, (_, _) => SetScope("selection-or-line"));
+        _modeAllItem  = new ToolStripMenuItem("Всё поле (Ctrl+A)", null, (_, _) => SetScope("always-all"));
+        modeMenu.DropDownItems.AddRange(new ToolStripItem[] { _modeWordItem, _modeLineItem, _modeAllItem });
+        menu.Items.Add(modeMenu);
+        UpdateScopeChecks();
+
+        menu.Items.Add(new ToolStripSeparator());
         var pauseItem = new ToolStripMenuItem("Приостановить") { CheckOnClick = true };
         pauseItem.CheckedChanged += (_, _) => _paused = pauseItem.Checked;
         menu.Items.Add(pauseItem);
@@ -90,13 +123,26 @@ internal sealed class SwitcherContext : ApplicationContext
 
         _window = new HotkeyWindow(id =>
         {
-            if (_paused) return;
+            if (_paused || _busy) return;
             if (IsActiveProcessExcluded()) return;
             RunConversion(id == 2);
         });
 
         RegisterHotKey(_window.Handle, 1, PrimaryModifiers, PrimaryVk);
         RegisterHotKey(_window.Handle, 2, CaseModifiers, CaseVk);
+    }
+
+    private void SetScope(string scope)
+    {
+        _scopeMode = scope;
+        UpdateScopeChecks();
+    }
+
+    private void UpdateScopeChecks()
+    {
+        _modeWordItem.Checked = _scopeMode == "selection-or-word";
+        _modeLineItem.Checked = _scopeMode == "selection-or-line";
+        _modeAllItem.Checked  = _scopeMode == "always-all";
     }
 
     protected override void ExitThreadCore()
@@ -111,83 +157,197 @@ internal sealed class SwitcherContext : ApplicationContext
 
     private void RunConversion(bool onlyInvertCase)
     {
-        long now = Environment.TickCount64;
-        bool doubleTap = DoubleTapFullLine && (now - _lastPressTicks < 450);
-        _lastPressTicks = now;
-
-        IDataObject? backup = null;
-        if (RestoreClipboard)
+        _busy = true;
+        try
         {
-            try { backup = Clipboard.GetDataObject(); } catch { }
-        }
+            long now = Environment.TickCount64;
+            bool doubleTap = DoubleTapFullLine && (now - _lastPressTicks < 450);
+            _lastPressTicks = now;
 
-        string text = CaptureSelection();
-        if (string.IsNullOrEmpty(text))
-        {
-            if (onlyInvertCase)
-                SendCtrlShiftLeft();
-            else if (ScopeMode == "always-all")
-                SendCtrlKey(0x41); // Ctrl+A
-            else if (ScopeMode == "selection-or-line" || doubleTap)
-                SendShiftHome();
-            else
-                SendCtrlShiftLeft();
+            // 1. Быстрое сохранение текста из буфера (без тормозного WinForms OLE)
+            string? backupText = null;
+            if (RestoreClipboard)
+                backupText = GetClipboardUnicodeText();
 
-            Thread.Sleep(35);
-            text = CaptureSelection();
-        }
+            // Сбрасываем физически зажатые модификаторы (важно для Shift+Pause)
+            ReleaseModifiers();
+            Thread.Sleep(5);
 
-        if (!string.IsNullOrEmpty(text) && !ShouldSkip(text, onlyInvertCase))
-        {
-            string converted;
-            if (onlyInvertCase)
+            // 2. Сначала быстро проверяем, выделен ли уже текст
+            string? text = TryCopySelection(55);
+            bool selectedByUs = false;
+
+            if (string.IsNullOrEmpty(text))
             {
-                converted = InvertCase(text);
-            }
-            else
-            {
-                bool enToRu = DetectEnToRu(text);
-                converted = MapText(text, enToRu ? EnToRu : RuToEn);
-                if (SwitchSystemLayout)
-                    SwitchLayout(enToRu ? 0x04190419 : 0x04090409);
-            }
+                if (onlyInvertCase)
+                    SelectLastWord();
+                else if (_scopeMode == "always-all")
+                    SendCtrlKey(VK_A);
+                else if (_scopeMode == "selection-or-line" || doubleTap)
+                    SelectToLineStart();
+                else
+                    SelectLastWord();
 
-            if (converted != text)
-            {
-                try
+                Thread.Sleep(15);
+                text = TryCopySelection(110);
+                selectedByUs = true;
+
+                // Если после слова стоял пробел и выделился только пробел — расширяем на слово слева
+                if (!onlyInvertCase && _scopeMode == "selection-or-word" && !doubleTap &&
+                    text != null && text.Length > 0 && string.IsNullOrWhiteSpace(text))
                 {
-                    Clipboard.SetText(converted);
-                    Thread.Sleep(25);
-                    SendCtrlKey(0x56); // Ctrl+V
+                    SelectLastWord();
+                    Thread.Sleep(12);
+                    string? extended = TryCopySelection(90);
+                    if (!string.IsNullOrEmpty(extended))
+                        text = extended;
+                }
+            }
+
+            bool modified = false;
+            if (!string.IsNullOrEmpty(text) && !ShouldSkip(text, onlyInvertCase))
+            {
+                string converted;
+                if (onlyInvertCase)
+                {
+                    converted = InvertCase(text);
+                }
+                else
+                {
+                    bool enToRu = DetectEnToRu(text);
+                    converted = MapText(text, enToRu ? EnToRu : RuToEn);
+                    if (SwitchSystemLayout)
+                        SwitchLayout(enToRu ? 0x04190419 : 0x04090409);
+                }
+
+                if (converted != text && SetClipboardUnicodeText(converted))
+                {
+                    Thread.Sleep(6);
+                    SendCtrlKey(VK_V);
+                    modified = true;
                     if (PlaySound)
                         System.Media.SystemSounds.Asterisk.Play();
                 }
-                catch { }
+            }
+
+            // Если выделили сами, но менять нечего — возвращаем курсор в конец выделения
+            if (!modified && selectedByUs && !string.IsNullOrEmpty(text))
+            {
+                SendExtendedTap(VK_RIGHT);
+            }
+
+            // 3. Возвращаем прежний буфер обмена асинхронно, чтобы не тормозить ввод
+            if (RestoreClipboard && backupText != null)
+            {
+                int myGen = Interlocked.Increment(ref _restoreGen);
+                string saved = backupText;
+                Task.Run(async () =>
+                {
+                    await Task.Delay(120).ConfigureAwait(false);
+                    if (Volatile.Read(ref _restoreGen) == myGen)
+                        SetClipboardUnicodeText(saved);
+                });
             }
         }
-
-        if (RestoreClipboard && backup != null)
+        finally
         {
-            Thread.Sleep(90);
-            try { Clipboard.SetDataObject(backup, true); } catch { }
+            _busy = false;
         }
     }
 
-    private static string CaptureSelection()
+    private string? TryCopySelection(int timeoutMs)
     {
-        try { Clipboard.Clear(); } catch { }
-        SendCtrlKey(0x43); // Ctrl+C
-        for (int i = 0; i < 12; i++)
+        uint seqBefore = GetClipboardSequenceNumber();
+        SendCtrlKey(VK_C);
+
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
         {
-            Thread.Sleep(20);
-            try
+            if (GetClipboardSequenceNumber() != seqBefore)
             {
-                if (Clipboard.ContainsText())
-                    return Clipboard.GetText();
+                Thread.Sleep(3);
+                return GetClipboardUnicodeText();
             }
-            catch { }
+            Thread.Sleep(3);
         }
-        return string.Empty;
+        return null;
+    }
+
+    private string? GetClipboardUnicodeText()
+    {
+        for (int attempt = 0; attempt < 15; attempt++)
+        {
+            if (OpenClipboard(_window.Handle))
+            {
+                try
+                {
+                    if (!IsClipboardFormatAvailable(CF_UNICODETEXT))
+                        return null;
+                    IntPtr hData = GetClipboardData(CF_UNICODETEXT);
+                    if (hData == IntPtr.Zero) return null;
+                    IntPtr ptr = GlobalLock(hData);
+                    if (ptr == IntPtr.Zero) return null;
+                    try
+                    {
+                        return Marshal.PtrToStringUni(ptr);
+                    }
+                    finally
+                    {
+                        GlobalUnlock(hData);
+                    }
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
+            }
+            Thread.Sleep(2);
+        }
+        return null;
+    }
+
+    private bool SetClipboardUnicodeText(string text)
+    {
+        for (int attempt = 0; attempt < 15; attempt++)
+        {
+            if (OpenClipboard(_window.Handle))
+            {
+                try
+                {
+                    EmptyClipboard();
+                    int bytes = (text.Length + 1) * 2;
+                    IntPtr hGlobal = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes);
+                    if (hGlobal == IntPtr.Zero) return false;
+                    IntPtr ptr = GlobalLock(hGlobal);
+                    if (ptr == IntPtr.Zero)
+                    {
+                        GlobalFree(hGlobal);
+                        return false;
+                    }
+                    try
+                    {
+                        Marshal.Copy(text.ToCharArray(), 0, ptr, text.Length);
+                        Marshal.WriteInt16(ptr, text.Length * 2, 0);
+                    }
+                    finally
+                    {
+                        GlobalUnlock(hGlobal);
+                    }
+                    if (SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero)
+                    {
+                        GlobalFree(hGlobal);
+                        return false;
+                    }
+                    return true;
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
+            }
+            Thread.Sleep(2);
+        }
+        return false;
     }
 
     private static bool ShouldSkip(string text, bool onlyInvertCase)
@@ -251,43 +411,185 @@ internal sealed class SwitcherContext : ApplicationContext
 
     private static void SwitchLayout(nint hkl)
     {
-        IntPtr hwnd = GetForegroundWindow();
-        if (hwnd != IntPtr.Zero)
-            PostMessage(hwnd, 0x0050, IntPtr.Zero, hkl); // WM_INPUTLANGCHANGEREQUEST
+        IntPtr target = GetFocusedWindow();
+        if (target != IntPtr.Zero)
+            PostMessage(target, 0x0050, IntPtr.Zero, hkl); // WM_INPUTLANGCHANGEREQUEST
     }
 
-    private static void SendCtrlKey(byte vk)
+    private static IntPtr GetFocusedWindow()
     {
-        keybd_event(0x11, 0, 0, UIntPtr.Zero); // Ctrl down
-        keybd_event(vk, 0, 0, UIntPtr.Zero);
-        keybd_event(vk, 0, 2, UIntPtr.Zero);
-        keybd_event(0x11, 0, 2, UIntPtr.Zero); // Ctrl up
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return IntPtr.Zero;
+        uint threadId = GetWindowThreadProcessId(fg, out _);
+        var info = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+        if (GetGUIThreadInfo(threadId, ref info) && info.hwndFocus != IntPtr.Zero)
+            return info.hwndFocus;
+        return fg;
     }
 
-    private static void SendCtrlShiftLeft()
+    // --- Надёжный ввод через SendInput со scan-кодами и KEYEVENTF_EXTENDEDKEY ---
+    private static INPUT MakeKey(ushort vk, bool keyUp, bool extended)
     {
-        keybd_event(0x11, 0, 0, UIntPtr.Zero); // Ctrl
-        keybd_event(0x10, 0, 0, UIntPtr.Zero); // Shift
-        keybd_event(0x25, 0, 0, UIntPtr.Zero); // Left
-        keybd_event(0x25, 0, 2, UIntPtr.Zero);
-        keybd_event(0x10, 0, 2, UIntPtr.Zero);
-        keybd_event(0x11, 0, 2, UIntPtr.Zero);
+        uint flags = 0;
+        if (extended) flags |= KEYEVENTF_EXTENDEDKEY;
+        if (keyUp) flags |= KEYEVENTF_KEYUP;
+        return new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            U = new InputUnion
+            {
+                ki = new KEYBDINPUT
+                {
+                    wVk = vk,
+                    wScan = (ushort)MapVirtualKey(vk, 0),
+                    dwFlags = flags,
+                    time = 0,
+                    dwExtraInfo = IntPtr.Zero
+                }
+            }
+        };
     }
 
-    private static void SendShiftHome()
+    private static void ReleaseModifiers()
     {
-        keybd_event(0x10, 0, 0, UIntPtr.Zero); // Shift
-        keybd_event(0x24, 0, 0, UIntPtr.Zero); // Home
-        keybd_event(0x24, 0, 2, UIntPtr.Zero);
-        keybd_event(0x10, 0, 2, UIntPtr.Zero);
+        var list = new List<INPUT>(6);
+        foreach (ushort vk in new[] { VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU })
+        {
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                list.Add(MakeKey(vk, true, vk == VK_RCONTROL || vk == VK_RMENU));
+        }
+        if (list.Count > 0)
+        {
+            var arr = list.ToArray();
+            SendInput((uint)arr.Length, arr, Marshal.SizeOf<INPUT>());
+        }
+    }
+
+    private static void SendCtrlKey(ushort vk)
+    {
+        INPUT[] downMods = { MakeKey(VK_LCONTROL, false, false) };
+        INPUT[] pressKey = { MakeKey(vk, false, false), MakeKey(vk, true, false) };
+        INPUT[] upMods   = { MakeKey(VK_LCONTROL, true, false) };
+        int sz = Marshal.SizeOf<INPUT>();
+        SendInput((uint)downMods.Length, downMods, sz);
+        Thread.Sleep(4);
+        SendInput((uint)pressKey.Length, pressKey, sz);
+        Thread.Sleep(4);
+        SendInput((uint)upMods.Length, upMods, sz);
+    }
+
+    private static void SelectLastWord()
+    {
+        // Обязателен KEYEVENTF_EXTENDEDKEY для VK_LEFT, иначе курсор уходит не туда
+        INPUT[] downMods = { MakeKey(VK_LCONTROL, false, false), MakeKey(VK_LSHIFT, false, false) };
+        INPUT[] pressKey = { MakeKey(VK_LEFT, false, true), MakeKey(VK_LEFT, true, true) };
+        INPUT[] upMods   = { MakeKey(VK_LSHIFT, true, false), MakeKey(VK_LCONTROL, true, false) };
+        int sz = Marshal.SizeOf<INPUT>();
+        SendInput((uint)downMods.Length, downMods, sz);
+        Thread.Sleep(10);
+        SendInput((uint)pressKey.Length, pressKey, sz);
+        Thread.Sleep(10);
+        SendInput((uint)upMods.Length, upMods, sz);
+    }
+
+    private static void SelectToLineStart()
+    {
+        // Shift+Home не затрагивает Ctrl+Shift переключения языка
+        INPUT[] downMods = { MakeKey(VK_LSHIFT, false, false) };
+        INPUT[] pressKey = { MakeKey(VK_HOME, false, true), MakeKey(VK_HOME, true, true) };
+        INPUT[] upMods   = { MakeKey(VK_LSHIFT, true, false) };
+        int sz = Marshal.SizeOf<INPUT>();
+        SendInput((uint)downMods.Length, downMods, sz);
+        Thread.Sleep(10);
+        SendInput((uint)pressKey.Length, pressKey, sz);
+        Thread.Sleep(10);
+        SendInput((uint)upMods.Length, upMods, sz);
+    }
+
+    private static void SendExtendedTap(ushort vk)
+    {
+        INPUT[] seq = { MakeKey(vk, false, true), MakeKey(vk, true, true) };
+        SendInput((uint)seq.Length, seq, Marshal.SizeOf<INPUT>());
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public InputUnion U;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HARDWAREINPUT
+    {
+        public uint uMsg;
+        public ushort wParamL;
+        public ushort wParamH;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GUITHREADINFO
+    {
+        public int cbSize;
+        public int flags;
+        public IntPtr hwndActive;
+        public IntPtr hwndFocus;
+        public IntPtr hwndCapture;
+        public IntPtr hwndMenuOwner;
+        public IntPtr hwndMoveSize;
+        public IntPtr hwndCaret;
+        public Rectangle rcCaret;
     }
 
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, nint lParam);
-    [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+    [DllImport("user32.dll")] private static extern bool CloseClipboard();
+    [DllImport("user32.dll")] private static extern bool EmptyClipboard();
+    [DllImport("user32.dll")] private static extern bool IsClipboardFormatAvailable(uint format);
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint uFormat);
+    [DllImport("user32.dll")] private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalFree(IntPtr hMem);
 
     private sealed class HotkeyWindow : NativeWindow
     {
